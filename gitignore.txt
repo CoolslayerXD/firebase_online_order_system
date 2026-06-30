@@ -1,0 +1,9 @@
+# 本機測試設定（若有）
+config.local.js
+*.local.html
+
+# 常見系統/編輯器暫存檔
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

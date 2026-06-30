@@ -1,0 +1,26 @@
+{
+  "menu": [
+    {
+      "docId": "1",
+      "id": "1",
+      "name": "Nasi Lemak",
+      "price": 12,
+      "stock": 50,
+      "category": "馬來西亞",
+      "image": "myimage.jpg",
+      "description": "餐點描述，可留空",
+      "sortOrder": 1
+    },
+    {
+      "docId": "2",
+      "id": "2",
+      "name": "Tea",
+      "price": 3,
+      "stock": 100,
+      "category": "飲料",
+      "image": "myimage.jpg",
+      "description": "",
+      "sortOrder": 2
+    }
+  ]
+}

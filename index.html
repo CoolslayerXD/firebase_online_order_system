@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>僑生週線上點餐</title>
+  <style>
+    body { font-family: 'Segoe UI', sans-serif; background: #f8f9fa; padding: 20px; margin: 0; }
+    .container { max-width: 500px; margin: 0 auto; background: white; padding: 20px; border-radius: 10px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+    .tabs { display: flex; border-bottom: 2px solid #ecf0f1; margin-bottom: 15px; }
+    .tab { flex: 1; text-align: center; padding: 10px; cursor: pointer; color: #7f8c8d; font-weight: bold; transition: 0.3s; }
+    .tab.active { color: #e67e22; border-bottom: 3px solid #e67e22; }
+    .menu-item { display: flex; justify-content: space-between; align-items: stretch; padding: 15px 0; border-bottom: 1px solid #eee; gap: 15px; }
+    .item-info { flex: 2; display: flex; flex-direction: column; justify-content: space-between; }
+    .item-image { flex: 1; max-width: 33.33%; object-fit: cover; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+    .item-name { font-size: 18px; font-weight: bold; color: #2c3e50; margin-bottom: 5px; }
+    .item-price { color: #e67e22; font-weight: bold; }
+    .item-desc  { color: #7f8c8d; font-size: 13px; margin-top: 3px; line-height: 1.5; }
+    .stock-warning { color: #e74c3c; font-size: 12px; font-weight: bold; margin-left: 10px; }
+    .qty-controls { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+    .qty-btn { width: 32px; height: 32px; border-radius: 50%; border: 1px solid #ddd; background: #fff; cursor: pointer; font-size: 18px; font-weight: bold; color: #34495e; }
+    .btn { background: #e67e22; color: white; border: none; padding: 12px; width: 100%; border-radius: 5px; cursor: pointer; margin-top: 15px; font-size: 16px; font-weight: bold; }
+    .btn-secondary { background: #95a5a6; }
+    .btn:disabled { background: #bdc3c7; cursor: not-allowed; }
+    .hidden { display: none; }
+    .order-box { background: #fdf2e9; padding: 15px; border-radius: 5px; border: 2px dashed #e67e22; margin-bottom: 15px; }
+    .error-box { text-align: center; padding: 30px; color: #e74c3c; }
+    .confirm-item { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #f0e0d0; }
+    .confirm-total { display: flex; justify-content: space-between; font-weight: bold; margin-top: 10px; font-size: 16px; }
+    .success-item { padding: 4px 0; color: #555; }
+  </style>
+</head>
+<body>
+<div id="submit-overlay" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.6); z-index:9999; align-items:center; justify-content:center;">
+  <div style="background:white; padding:30px 40px; border-radius:12px; text-align:center; box-shadow:0 8px 32px rgba(0,0,0,0.3);">
+    <div style="font-size:36px; margin-bottom:12px;">⏳</div>
+    <p style="font-size:18px; font-weight:bold; margin:0 0 8px;">訂單處理中...</p>
+    <p style="color:#7f8c8d; margin:0; font-size:14px;">請稍候，請勿關閉此頁面</p>
+    <!-- 修復3：顯示剩餘等待時間，讓使用者知道系統還在運作 -->
+    <p id="overlay-timer" style="color:#e67e22; margin:8px 0 0; font-size:13px;"></p>
+  </div>
+</div>
+<div class="container">
+  <div id="view-loading"><h2>載入菜單中...</h2></div>
+  <div id="view-error" class="hidden">
+    <div class="error-box">
+      <h3>⚠️ 無法載入菜單</h3>
+      <p id="error-msg">請稍後再試</p>
+      <button class="btn" onclick="location.reload()">重新整理</button>
+    </div>
+  </div>
+  <div id="view-menu" class="hidden">
+    <h2 style="text-align: center; color: #d35400;">歡迎點餐~~（餐點需要等待10-15分鐘）</h2>
+    <p style="text-align: center; color: #e74c3c; font-weight: bold; margin: 0 0 12px;">💵 僅接受現金付款</p>
+    <div class="tabs">
+      <div class="tab active" onclick="switchCategory('馬來西亞')">馬來西亞</div>
+      <div class="tab" onclick="switchCategory('印尼')">印尼</div>
+      <div class="tab" onclick="switchCategory('香港&澳門')">香港&澳門</div>
+    </div>
+    <div id="menu-list"></div>
+    <button class="btn" onclick="goToConfirm()">確認餐點，下一步</button>
+  </div>
+  <div id="view-confirm" class="hidden">
+    <h2>確認您的訂單</h2>
+    <div id="order-summary"></div>
+    <button id="btn-submit" class="btn" onclick="submitOrder()">送出訂單</button>
+    <button id="btn-back" class="btn btn-secondary" onclick="confirmBackToMenu()">返回修改</button>
+  </div>
+  <div id="view-success" class="hidden">
+    <h2>訂單已成立！</h2>
+    <div class="order-box">
+      <p><strong>建立時間：</strong><span id="res-time"></span></p>
+      <p><strong>訂單編號：</strong><span id="res-id" style="color: #e74c3c; font-size: 20px; font-weight:bold;"></span></p>
+      <hr>
+      <div id="res-items" style="margin: 10px 0;"></div>
+      <h3 style="color: #27ae60;">總金額：$<span id="res-total"></span></h3>
+      <p style="color: #c0392b; font-weight: bold; font-size: 1.17em; margin-top: 10px;">⚠️ 請截圖此畫面作為取餐與付款證明 在櫃檯付款和在領餐區領餐時出示此截圖</p>
+    </div>
+    <button class="btn" onclick="location.reload()">返回主頁</button>
+  </div>
+</div>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
+<script src="firebase-config.js"></script>
+<script>
+  firebase.initializeApp(window.firebaseConfig);
+  const firestoreDb = firebase.firestore();
+  // 修復3：fetch 逾時時間（毫秒）
+  const FETCH_TIMEOUT_MS = 35000;
+
+  let menuData        = [];
+  let cart            = {};
+  let currentCategory = '馬來西亞';
+  let checkoutToken   = null;
+  let overlayTimerInterval = null;
+
+  function formatDateKey(date) {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return '' + year + month + day;
+  }
+
+  function getFirebaseMenu() {
+    return firestoreDb.collection('menu').get()
+      .then(snapshot => {
+        const menu = [];
+        snapshot.forEach(doc => {
+          const item = doc.data();
+          item.id = item.id || doc.id;
+          menu.push(item);
+        });
+        menu.sort((a, b) => Number(a.sortOrder || a.id || 0) - Number(b.sortOrder || b.id || 0));
+        return { menu: menu, checkoutToken: 'firebase' };
+      });
+  }
+
+  function submitFirebaseOrder(finalCart) {
+    const createdAt = new Date();
+    const dateKey = formatDateKey(createdAt);
+    let result = null;
+
+    return firestoreDb.runTransaction(transaction => {
+      const counterRef = firestoreDb.collection('counters').doc(dateKey);
+      const orderRefs = finalCart.map(item => firestoreDb.collection('menu').doc(String(item.id)));
+      const ticketRefs = finalCart.map(item => firestoreDb.collection('ticketCounts').doc(String(item.id)));
+
+      return transaction.get(counterRef)
+        .then(counterDoc => Promise.all([
+          Promise.resolve(counterDoc),
+          Promise.all(orderRefs.map(ref => transaction.get(ref))),
+          Promise.all(ticketRefs.map(ref => transaction.get(ref)))
+        ]))
+        .then(([counterDoc, menuDocs, ticketDocs]) => {
+          const seq = (counterDoc.exists ? Number(counterDoc.data().seq || 0) : 0) + 1;
+          const orderId = dateKey + "-訂單編號-" + String(seq).padStart(3, '0');
+          const cartForOrder = [];
+          const itemLines = [];
+          let totalPrice = 0;
+
+          finalCart.forEach((cartItem, index) => {
+            const menuDoc = menuDocs[index];
+            if (!menuDoc.exists) {
+              throw new Error("找不到餐點資料，請重新整理頁面後再試。");
+            }
+
+            const menuItem = menuDoc.data();
+            const qty = Number(cartItem.qty);
+            const stock = Number(menuItem.stock || 0);
+            if (!Number.isInteger(qty) || qty < 1) {
+              throw new Error("訂單數量異常，請重新整理頁面後再試。");
+            }
+            if (stock < qty) {
+              throw new Error("抱歉，" + menuItem.name + " 庫存不足，請重新選擇。");
+            }
+
+            const ticketDoc = ticketDocs[index];
+            const previousCount = ticketDoc.exists ? Number(ticketDoc.data().count || 0) : 0;
+            const ticketNums = [];
+            for (let t = 1; t <= qty; t++) ticketNums.push(previousCount + t);
+            const ticketSuffix = qty === 1
+              ? " 領餐券" + ticketNums[0] + "號"
+              : " -- 領餐券" + ticketNums.join(" ") + "號";
+
+            totalPrice += Number(menuItem.price || 0) * qty;
+            itemLines.push(menuItem.name + " * " + qty + ticketSuffix);
+            cartForOrder.push({ id: String(cartItem.id), name: menuItem.name, qty: qty });
+
+            transaction.update(orderRefs[index], { stock: stock - qty });
+            transaction.set(ticketRefs[index], { count: previousCount + qty }, { merge: true });
+          });
+
+          const itemsDetails = itemLines.join(", ");
+          const orderRef = firestoreDb.collection('orders').doc(orderId);
+          transaction.set(counterRef, { seq: seq }, { merge: true });
+          transaction.set(orderRef, {
+            time: createdAt.toISOString(),
+            createdAt: firebase.firestore.Timestamp.fromDate(createdAt),
+            orderId: orderId,
+            items: itemsDetails,
+            totalPrice: totalPrice,
+            status: "未付款",
+            cart: cartForOrder
+          });
+
+          result = {
+            status: "success",
+            orderId: orderId,
+            totalPrice: totalPrice,
+            itemsDetails: itemsDetails
+          };
+        });
+    }).then(() => result);
+  }
+
+  // 修復3：帶逾時的 fetch，超過 35 秒自動放棄
+  function fetchWithTimeout(url, options, timeoutMs) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    return fetch(url, { ...options, signal: controller.signal })
+      .finally(() => clearTimeout(timer));
+  }
+
+  // 修復3：遮罩上的倒數計時器
+  function startOverlayTimer(seconds) {
+    let remaining = seconds;
+    const timerEl = document.getElementById('overlay-timer');
+    timerEl.textContent = '最長等待 ' + remaining + ' 秒...';
+    overlayTimerInterval = setInterval(() => {
+      remaining--;
+      if (remaining > 0) {
+        timerEl.textContent = '最長等待 ' + remaining + ' 秒...';
+      } else {
+        clearInterval(overlayTimerInterval);
+        timerEl.textContent = '即將回報結果...';
+      }
+    }, 1000);
+  }
+
+  function stopOverlayTimer() {
+    if (overlayTimerInterval) {
+      clearInterval(overlayTimerInterval);
+      overlayTimerInterval = null;
+    }
+    document.getElementById('overlay-timer').textContent = '';
+  }
+
+  getFirebaseMenu()
+    .then(data => {
+      // 問題1修復：getMenu 在速率限制觸發時會回傳 status:"error"
+      if (data.status === "error") {
+        document.getElementById('error-msg').textContent = data.message;
+        switchView('view-error');
+        return;
+      }
+      checkoutToken = data.checkoutToken;
+      menuData = data.menu;
+      menuData.forEach(item => { cart[String(item.id)] = 0; });
+      renderAllItems();
+      switchView('view-menu');
+    })
+    .catch(() => {
+      document.getElementById('error-msg').textContent = '連線失敗，請確認網路後重新整理。';
+      switchView('view-error');
+    });
+
+  function renderAllItems() {
+    const list = document.getElementById('menu-list');
+    list.innerHTML = '';
+    if (menuData.length === 0) {
+      const p = document.createElement('p');
+      p.style.cssText = 'text-align:center; color:#95a5a6; padding:20px;';
+      p.textContent = '目前沒有餐點';
+      list.appendChild(p);
+      return;
+    }
+    menuData.forEach(item => {
+      const sid      = String(item.id);
+      const category = item.category || '馬來西亞';
+      const wrapper  = document.createElement('div');
+      wrapper.className = 'menu-item';
+      wrapper.dataset.category = category;
+      wrapper.style.display = (category === currentCategory) ? 'flex' : 'none';
+      const infoDiv = document.createElement('div');
+      infoDiv.className = 'item-info';
+      const topDiv = document.createElement('div');
+      const nameDiv = document.createElement('div');
+      nameDiv.className = 'item-name';
+      nameDiv.textContent = item.name;
+      const priceSpan = document.createElement('span');
+      priceSpan.className = 'item-price';
+      priceSpan.textContent = '$' + item.price;
+      const stockSpan = document.createElement('span');
+      stockSpan.id = 'stock-msg-' + sid;
+      stockSpan.className = 'stock-warning';
+      if (item.stock === 0)      stockSpan.textContent = '已售罄';
+      else if (item.stock <= 10) stockSpan.textContent = '最後 ' + item.stock + ' 份';
+      topDiv.appendChild(nameDiv);
+      topDiv.appendChild(priceSpan);
+      // 餐點描述（Inventory G欄），支援 \n 換行成多行，用 textContent 防 XSS
+      if (item.description) {
+        const descDiv = document.createElement('div');
+        descDiv.className = 'item-desc';
+        item.description.split('\n').forEach((line, idx) => {
+          if (idx > 0) descDiv.appendChild(document.createElement('br'));
+          const t = document.createElement('span');
+          t.textContent = line;
+          descDiv.appendChild(t);
+        });
+        topDiv.appendChild(descDiv);
+      }
+      topDiv.appendChild(stockSpan);
+      const qtyDiv = document.createElement('div');
+      qtyDiv.className = 'qty-controls';
+      const minusBtn = document.createElement('button');
+      minusBtn.className = 'qty-btn';
+      minusBtn.textContent = '-';
+      minusBtn.disabled = (item.stock === 0);
+      minusBtn.dataset.id = sid;
+      minusBtn.dataset.change = '-1';
+      minusBtn.addEventListener('click', handleQtyClick);
+      const qtySpan = document.createElement('span');
+      qtySpan.id = 'qty-' + sid;
+      qtySpan.style.cssText = 'font-size:18px; font-weight:bold; width:20px; text-align:center;';
+      qtySpan.textContent = '0';
+      const plusBtn = document.createElement('button');
+      plusBtn.className = 'qty-btn';
+      plusBtn.textContent = '+';
+      plusBtn.disabled = (item.stock === 0);
+      plusBtn.dataset.id = sid;
+      plusBtn.dataset.change = '1';
+      plusBtn.addEventListener('click', handleQtyClick);
+      qtyDiv.appendChild(minusBtn);
+      qtyDiv.appendChild(qtySpan);
+      qtyDiv.appendChild(plusBtn);
+      infoDiv.appendChild(topDiv);
+      infoDiv.appendChild(qtyDiv);
+      const img = document.createElement('img');
+      img.className = 'item-image';
+      img.alt = item.name;
+      const imgSrc = String(item.image || '');
+      img.src = (imgSrc.startsWith('https://') || (!imgSrc.startsWith('http') && !imgSrc.startsWith('//')))
+        ? imgSrc : 'myimage.jpg';
+      wrapper.appendChild(infoDiv);
+      wrapper.appendChild(img);
+      list.appendChild(wrapper);
+    });
+  }
+
+  function switchCategory(category) {
+    currentCategory = category;
+    document.querySelectorAll('.tab').forEach(tab => {
+      tab.classList.toggle('active', tab.innerText === category);
+    });
+    document.querySelectorAll('#menu-list .menu-item').forEach(el => {
+      el.style.display = (el.dataset.category === category) ? 'flex' : 'none';
+    });
+  }
+
+  function handleQtyClick(e) {
+    updateQty(e.currentTarget.dataset.id, parseInt(e.currentTarget.dataset.change, 10));
+  }
+
+  function updateQty(sid, change) {
+    const item = menuData.find(m => String(m.id) === sid);
+    if (!item) return;
+    const newQty = (cart[sid] || 0) + change;
+    if (newQty < 0) return;
+    if (newQty > item.stock) { alert('【' + item.name + '】已達庫存上限！'); return; }
+    cart[sid] = newQty;
+    document.getElementById('qty-' + sid).textContent = newQty;
+    const remain = item.stock - newQty;
+    const msgSpan = document.getElementById('stock-msg-' + sid);
+    if (remain === 0)      msgSpan.textContent = '已達購買上限';
+    else if (remain <= 10) msgSpan.textContent = '最後 ' + remain + ' 份';
+    else                   msgSpan.textContent = '';
+  }
+
+  function goToConfirm() {
+    const summaryDiv = document.getElementById('order-summary');
+    summaryDiv.innerHTML = '';
+    let total = 0, hasItem = false;
+    const frag = document.createDocumentFragment();
+    menuData.forEach(item => {
+      const sid = String(item.id);
+      if (cart[sid] > 0) {
+        hasItem = true;
+        const sub = cart[sid] * item.price;
+        total += sub;
+        const row = document.createElement('div');
+        row.className = 'confirm-item';
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = item.name + ' × ' + cart[sid];
+        const priceSpan = document.createElement('span');
+        priceSpan.textContent = '$' + sub;
+        row.appendChild(nameSpan);
+        row.appendChild(priceSpan);
+        frag.appendChild(row);
+      }
+    });
+    if (!hasItem) { alert('請先選擇餐點！'); return; }
+    const hr = document.createElement('hr');
+    frag.appendChild(hr);
+    const totalRow = document.createElement('div');
+    totalRow.className = 'confirm-total';
+    const totalLabel = document.createElement('span');
+    totalLabel.textContent = '總計';
+    const totalAmt = document.createElement('span');
+    totalAmt.style.color = '#e67e22';
+    totalAmt.textContent = '$' + total;
+    totalRow.appendChild(totalLabel);
+    totalRow.appendChild(totalAmt);
+    frag.appendChild(totalRow);
+    summaryDiv.appendChild(frag);
+    switchView('view-confirm');
+  }
+
+  function submitOrder() {
+    if (!checkoutToken) {
+      alert('結帳憑證已失效，請重新整理頁面後再試！');
+      return;
+    }
+    const overlay   = document.getElementById('submit-overlay');
+    const submitBtn = document.getElementById('btn-submit');
+    overlay.style.display = 'flex';
+    submitBtn.textContent = '處理中...';
+    submitBtn.disabled    = true;
+    // 修復3：啟動遮罩倒數計時
+    startOverlayTimer(Math.floor(FETCH_TIMEOUT_MS / 1000));
+
+    const finalCart = [];
+    menuData.forEach(item => {
+      const sid = String(item.id);
+      if (cart[sid] > 0) finalCart.push({ id: item.id, name: item.name, qty: cart[sid] });
+    });
+    checkoutToken = null;
+
+    // 修復3：使用帶逾時的 Firebase 送單，35 秒後提示使用者
+    Promise.race([
+      submitFirebaseOrder(finalCart),
+      new Promise((_, reject) => setTimeout(() => {
+        const err = new Error('timeout');
+        err.name = 'AbortError';
+        reject(err);
+      }, FETCH_TIMEOUT_MS))
+    ])
+      .then(res => {
+        stopOverlayTimer();
+        overlay.style.display = 'none';
+        if (res.status === "error") {
+          alert(res.message);
+          submitBtn.textContent = '送出失敗，請重新整理頁面';
+        } else {
+          document.getElementById('res-time').textContent  = new Date().toLocaleString();
+          document.getElementById('res-id').textContent    = res.orderId;
+          document.getElementById('res-total').textContent = res.totalPrice;
+          const itemsDiv = document.getElementById('res-items');
+          itemsDiv.innerHTML = '';
+          res.itemsDetails.split(', ').forEach(line => {
+            const p = document.createElement('p');
+            p.className = 'success-item';
+            p.textContent = line;
+            itemsDiv.appendChild(p);
+          });
+          switchView('view-success');
+        }
+      })
+      .catch(err => {
+        stopOverlayTimer();
+        overlay.style.display = 'none';
+        // 修復1+3：區分「逾時/系統繁忙」和「一般網路錯誤」
+        if (err.name === 'AbortError') {
+          alert('⚠️ 系統目前非常繁忙，您的訂單可能尚未成立。\n\n請稍等 30 秒後重新整理頁面，若訂單未出現再重新點餐。');
+        } else {
+          alert('系統連線異常，請稍後再試一次。');
+        }
+        submitBtn.textContent = '送出失敗，請重新整理頁面';
+        submitBtn.disabled    = false;
+      });
+  }
+
+  function confirmBackToMenu() {
+    if (confirm('確定要返回修改嗎？\n（已選餐點不會清除）')) {
+      switchView('view-menu');
+    }
+  }
+
+  function switchView(id) {
+    ['view-loading', 'view-error', 'view-menu', 'view-confirm', 'view-success']
+      .forEach(v => document.getElementById(v).classList.add('hidden'));
+    document.getElementById(id).classList.remove('hidden');
+  }
+</script>
+</body>
+</html>

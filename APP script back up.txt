@@ -1,0 +1,334 @@
+// ============================================================
+// 【安全修改說明】
+// Issue 1: 移除 hardcoded fallback token，若未設定則拒絕所有 admin 請求
+// Issue 2: Admin 操作全部移至 doPost，token 放在 request body 而非 URL
+// Issue 3: 改用後端一次性結帳 Token，從根本防止直接呼叫 API 洗單
+// Issue 4: 後端自行計算金額與品項，完全不信任前端傳入的 totalPrice / itemsDetails
+// Issue 7: 訂單號加隨機 4 碼 hex 後綴，防止連續枚舉
+// Issue 8: Admin 登入失敗 5 次後鎖定 5 分鐘
+// 問題1修復: getMenu 加每分鐘請求次數上限，防止 DoS 耗盡 Cache 配額
+// 問題5修復: 先寫訂單（處理中）→ 再扣庫存 → 更新為未付款，避免 crash 造成庫存扣走但訂單不存在
+// 任務1: 訂單號格式改為 YYYYMMDD-訂單編號-SEQ，移除隨機後綴與 ORD- 前綴
+// 任務2: 訂單寫入時計算各餐點累計領餐卷號碼
+// 任務4: 新增「已取餐」狀態；handleGetOrders 過濾「不成立」訂單
+// ============================================================
+
+// ⚠️ 必須在「專案設定 > 指令碼屬性」設定 ADMIN_TOKEN，否則 admin 功能全部無效
+const ADMIN_TOKEN = PropertiesService.getScriptProperties().getProperty('ADMIN_TOKEN');
+
+// ─────────────────────────────────────────────
+// Issue 8：Admin Token 驗證 + 暴力破解鎖定
+// 失敗 5 次 → 鎖定 5 分鐘；成功後重置計數
+// ─────────────────────────────────────────────
+function validateAdminToken(token) {
+  var cache    = CacheService.getScriptCache();
+  var lockKey  = "admin_locked";
+  var failKey  = "admin_fail_count";
+
+  if (!ADMIN_TOKEN) {
+    return { valid: false, message: "伺服器尚未設定 Admin Token，請聯絡管理員。" };
+  }
+  if (cache.get(lockKey)) {
+    return { valid: false, message: "⚠️ 管理員帳號已被鎖定，請等待 5 分鐘後再試。" };
+  }
+  if (token !== ADMIN_TOKEN) {
+    var failCount = parseInt(cache.get(failKey) || "0", 10) + 1;
+    if (failCount >= 5) {
+      cache.put(lockKey, "1", 300);
+      cache.remove(failKey);
+      return { valid: false, message: "⚠️ 密碼錯誤次數過多，已鎖定 5 分鐘！" };
+    }
+    cache.put(failKey, String(failCount), 300);
+    return { valid: false, message: "驗證失敗：密碼錯誤（第 " + failCount + " 次，達 5 次將鎖定 5 分鐘）" };
+  }
+  cache.remove(failKey);
+  return { valid: true };
+}
+
+// ─────────────────────────────────────────────
+// doPost：處理「顧客下單」與「Admin 操作」
+// ─────────────────────────────────────────────
+function doPost(e) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+
+  try {
+    var payload = JSON.parse(e.postData.contents);
+    var action  = payload.action;
+
+    // ── Admin 操作 ──
+    if (action === "getOrders" || action === "updateStatus") {
+      var authResult = validateAdminToken(payload.token);
+      if (!authResult.valid) {
+        return createJsonResponse({ status: "error", message: authResult.message });
+      }
+      if (action === "getOrders") {
+        lock.releaseLock();
+        return handleGetOrders();
+      }
+      if (action === "updateStatus") {
+        return handleUpdateStatus(payload, lock);
+      }
+    }
+
+    // ── 顧客下單 ──
+
+    // Issue 3：驗證一次性結帳 Token
+    var cache = CacheService.getScriptCache();
+    var checkoutToken = payload.checkoutToken;
+    if (!checkoutToken || !cache.get("ct_" + checkoutToken)) {
+      return createJsonResponse({
+        status: "error",
+        message: "⚠️ 訂單驗證失敗，請重新整理頁面後再試！"
+      });
+    }
+    cache.remove("ct_" + checkoutToken);
+
+    var ss         = SpreadsheetApp.getActiveSpreadsheet();
+    var orderSheet = ss.getSheetByName("Orders");
+    var invSheet   = ss.getSheetByName("Inventory");
+    var cart       = payload.cart;
+
+    if (!Array.isArray(cart) || cart.length === 0) {
+      return createJsonResponse({ status: "error", message: "購物車是空的！" });
+    }
+
+    // 讀取庫存
+    var invData  = invSheet.getDataRange().getValues();
+    var stockMap = {};
+    for (var i = 1; i < invData.length; i++) {
+      stockMap[String(invData[i][0])] = {
+        row:   i + 1,
+        name:  invData[i][1],
+        price: invData[i][2],
+        stock: invData[i][3]
+      };
+    }
+
+    // 驗證購物車
+    for (var i = 0; i < cart.length; i++) {
+      var item = cart[i];
+      var inv  = stockMap[String(item.id)];
+      if (!inv) {
+        return createJsonResponse({ status: "error", message: "發現無效商品，請重新整理頁面！" });
+      }
+      if (typeof item.qty !== 'number' || !Number.isInteger(item.qty) || item.qty < 1) {
+        return createJsonResponse({ status: "error", message: "訂單資料異常，請重新整理頁面！" });
+      }
+      if (inv.stock < item.qty) {
+        return createJsonResponse({ status: "error", message: "抱歉，【" + inv.name + "】庫存不足，請重新整理頁面！" });
+      }
+    }
+
+    // 任務1：訂單號格式改為 YYYYMMDD-訂單編號-SEQ
+    var dateStr   = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyyMMdd");
+    var orderData = orderSheet.getDataRange().getValues();
+    var seq       = 1;
+    if (orderData.length > 1) {
+      var lastOrderId = orderData[orderData.length - 1][1];
+      if (lastOrderId && lastOrderId.indexOf(dateStr) !== -1) {
+        var parts   = lastOrderId.split('-');
+        var lastSeq = parseInt(parts[2], 10);
+        seq = lastSeq + 1;
+      }
+    }
+    var newOrderId = dateStr + "-訂單編號-" + ("000" + seq).slice(-3);
+
+    // 任務2：計算各餐點的累計領餐卷號碼（讀取所有既有訂單，含所有狀態）
+    // 必須在 appendRow 之前讀取，確保不計入當前訂單
+    var itemTicketCounts = {};
+    for (var i = 1; i < orderData.length; i++) {
+      var prevCartJson = orderData[i][5]; // F欄：cart JSON
+      if (prevCartJson) {
+        try {
+          var prevCartData = JSON.parse(prevCartJson);
+          for (var j = 0; j < prevCartData.length; j++) {
+            var pid = String(prevCartData[j].id);
+            itemTicketCounts[pid] = (itemTicketCounts[pid] || 0) + prevCartData[j].qty;
+          }
+        } catch (e2) {}
+      }
+    }
+
+    // Issue 4：後端重新計算金額，並加入領餐卷號碼（任務2）
+    var serverTotal    = 0;
+    var serverItemsArr = [];
+    for (var i = 0; i < cart.length; i++) {
+      var item = cart[i];
+      var inv  = stockMap[String(item.id)];
+      serverTotal += inv.price * item.qty;
+
+      // 計算此品項的領餐卷號碼
+      var prevCount  = itemTicketCounts[String(item.id)] || 0;
+      var ticketNums = [];
+      for (var t = 1; t <= item.qty; t++) {
+        ticketNums.push(prevCount + t);
+      }
+      var ticketSuffix = (item.qty === 1)
+        ? " 領餐卷" + ticketNums[0] + " 號"
+        : " -- 領餐卷" + ticketNums.join(" ") + " 號";
+      serverItemsArr.push(inv.name + " * " + item.qty + ticketSuffix);
+    }
+    var serverItemsDetails = serverItemsArr.join(", ");
+
+    // 問題5修復：先寫訂單（狀態「處理中」），再扣庫存，最後更新狀態
+    orderSheet.appendRow([
+      Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss"),
+      newOrderId,
+      serverItemsDetails,
+      serverTotal,
+      "處理中",
+      JSON.stringify(cart)
+    ]);
+    var orderRow = orderSheet.getLastRow();
+
+    // 扣除庫存
+    for (var i = 0; i < cart.length; i++) {
+      var item = cart[i];
+      var inv  = stockMap[String(item.id)];
+      invSheet.getRange(inv.row, 4).setValue(inv.stock - item.qty);
+    }
+
+    // 庫存扣除完成，更新訂單狀態為「未付款」
+    orderSheet.getRange(orderRow, 5).setValue("未付款");
+
+    return createJsonResponse({
+      status:       "success",
+      orderId:      newOrderId,
+      totalPrice:   serverTotal,
+      itemsDetails: serverItemsDetails
+    });
+
+  } catch (error) {
+    var msg = (error.message && error.message.indexOf('Could not obtain lock') !== -1)
+      ? '⚠️ 系統目前非常繁忙，請稍候 30 秒後重新整理頁面再試！'
+      : '系統發生錯誤：' + error.message;
+    return createJsonResponse({ status: "error", message: msg });
+  } finally {
+    try { lock.releaseLock(); } catch (ex) {}
+  }
+}
+
+// ─────────────────────────────────────────────
+// doGet：僅開放取得菜單 + 每分鐘請求次數上限
+// ─────────────────────────────────────────────
+function doGet(e) {
+  var action = e.parameter.action;
+
+  if (action === "getMenu") {
+    var cache = CacheService.getScriptCache();
+
+    // 問題1修復：以當前「分鐘」為 key 計算全域請求次數，上限 150 次/分鐘
+    var minuteKey    = "menu_rate_" + Math.floor(Date.now() / 60000);
+    var currentCount = parseInt(cache.get(minuteKey) || "0", 10);
+    if (currentCount >= 150) {
+      return createJsonResponse({
+        status:  "error",
+        message: "⚠️ 系統目前請求量過高，請稍候 1 分鐘後再重新整理！"
+      });
+    }
+    cache.put(minuteKey, String(currentCount + 1), 120);
+
+    var ss       = SpreadsheetApp.getActiveSpreadsheet();
+    var invSheet = ss.getSheetByName("Inventory");
+    var invData  = invSheet.getDataRange().getValues();
+    var menu     = [];
+    for (var i = 1; i < invData.length; i++) {
+      if (!invData[i][0]) continue; // 跳過空白列（getDataRange 可能包含曾有資料的空列）
+      menu.push({
+        id:          invData[i][0],
+        name:        invData[i][1],
+        price:       invData[i][2],
+        stock:       invData[i][3],
+        category:    invData[i][4] || "馬來西亞",
+        image:       invData[i][5] || "myimage.jpg",
+        description: invData[i][6] || ""   // G欄：餐點描述（可空白）
+      });
+    }
+
+    var token = Utilities.getUuid();
+    cache.put("ct_" + token, "1", 1800); // 30 分鐘有效
+
+    return createJsonResponse({ menu: menu, checkoutToken: token });
+  }
+
+  return createJsonResponse({ status: "error", message: "不支援的操作" });
+}
+
+// ─────────────────────────────────────────────
+// Admin 輔助函式
+// ─────────────────────────────────────────────
+function handleGetOrders() {
+  var ss         = SpreadsheetApp.getActiveSpreadsheet();
+  var orderSheet = ss.getSheetByName("Orders");
+  var data       = orderSheet.getDataRange().getValues();
+  var allOrders  = [];
+  for (var i = 1; i < data.length; i++) {
+    // 任務4b：「不成立」訂單仍存於 Sheet 但不回傳給 admin 顯示
+    if (data[i][4] === "不成立") continue;
+    allOrders.push({
+      time:       data[i][0],
+      orderId:    data[i][1],
+      items:      data[i][2],
+      totalPrice: data[i][3],
+      status:     data[i][4]
+    });
+  }
+  return createJsonResponse(allOrders.reverse());
+}
+
+function handleUpdateStatus(payload, lock) {
+  var targetId  = payload.orderId;
+  var newStatus = payload.status;
+
+  // 任務4：加入「已取餐」為合法目標狀態
+  if (newStatus !== "已付款" && newStatus !== "不成立" && newStatus !== "未付款" && newStatus !== "已取餐") {
+    return createJsonResponse({ status: "error", message: "無效的狀態值" });
+  }
+
+  var ss         = SpreadsheetApp.getActiveSpreadsheet();
+  var orderSheet = ss.getSheetByName("Orders");
+  var invSheet   = ss.getSheetByName("Inventory");
+  var data       = orderSheet.getDataRange().getValues();
+
+  for (var i = 1; i < data.length; i++) {
+    if (data[i][1] === targetId) {
+      var currentStatus = data[i][4];
+
+      // 只允許「未付款/處理中/已付款」的訂單變更
+      // 「已取餐」與「不成立」為終態，無法再修改
+      if (currentStatus !== "未付款" && currentStatus !== "處理中" && currentStatus !== "已付款") {
+        return createJsonResponse({ status: "error", message: "此訂單狀態（" + currentStatus + "）無法再變更。" });
+      }
+
+      orderSheet.getRange(i + 1, 5).setValue(newStatus);
+
+      // 「不成立」時退還庫存（不論原狀態是未付款、處理中、或已付款）
+      if (newStatus === "不成立") {
+        var cartJson = data[i][5];
+        if (cartJson) {
+          var cart    = JSON.parse(cartJson);
+          var invData = invSheet.getDataRange().getValues();
+          var invRowMap = {};
+          for (var k = 1; k < invData.length; k++) {
+            invRowMap[String(invData[k][0])] = { row: k + 1, stock: invData[k][3] };
+          }
+          for (var j = 0; j < cart.length; j++) {
+            var entry = invRowMap[String(cart[j].id)];
+            if (entry) {
+              invSheet.getRange(entry.row, 4).setValue(entry.stock + cart[j].qty);
+            }
+          }
+        }
+      }
+      return createJsonResponse({ status: "success" });
+    }
+  }
+  return createJsonResponse({ status: "error", message: "找不到該訂單" });
+}
+
+function createJsonResponse(data) {
+  return ContentService
+    .createTextOutput(JSON.stringify(data))
+    .setMimeType(ContentService.MimeType.JSON);
+}

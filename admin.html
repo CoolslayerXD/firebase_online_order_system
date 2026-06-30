@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>店家管理控制台</title>
+  <style>
+    body { font-family: 'Segoe UI', sans-serif; background: #ecf0f1; padding: 20px; }
+    .header-container { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+    h1 { color: #2c3e50; margin: 0; }
+    .control-panel { display: flex; gap: 10px; align-items: center; }
+    .sound-btn { padding: 10px 20px; font-size: 16px; border-radius: 8px; border: none; cursor: pointer; font-weight: bold; transition: 0.3s; }
+    .sound-off { background-color: #e74c3c; color: white; }
+    .sound-on  { background-color: #27ae60; color: white; box-shadow: 0 0 10px #27ae60; }
+    .refresh-status { font-size: 14px; color: #7f8c8d; }
+    .board { display: flex; gap: 20px; overflow-x: auto; }
+    .column { flex: 1; min-width: 300px; background: white; border-radius: 8px; padding: 15px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); }
+    .column h3 { text-align: center; padding-bottom: 10px; border-bottom: 3px solid; }
+    .col-unpaid h3   { border-color: #e74c3c; color: #e74c3c; }
+    .col-paid h3     { border-color: #27ae60; color: #27ae60; }
+    .col-collected h3 { border-color: #7f8c8d; color: #7f8c8d; }
+    .order-card { background: #f9f9f9; border: 1px solid #ddd; border-left: 5px solid #ccc; padding: 15px; margin-bottom: 15px; border-radius: 5px; animation: fadeIn 0.5s; }
+    .order-card.unpaid     { border-left-color: #e74c3c; }
+    .order-card.paid       { border-left-color: #27ae60; }
+    .order-card.collected  { border-left-color: #7f8c8d; opacity: 0.7; }
+    .order-card.processing { border-left-color: #e67e22; background: #fef9f0; }
+    .card-time    { font-size: 12px; color: #666; margin-bottom: 4px; }
+    .card-id      { font-size: 18px; font-weight: bold; display: block; margin-bottom: 6px; }
+    .card-items   { margin: 8px 0; font-weight: bold; color: #2980b9; }
+    .card-item-line { margin: 2px 0; }
+    .card-total   { color: #d35400; font-weight: bold; }
+    .actions { display: flex; gap: 10px; margin-top: 10px; }
+    .btn { flex: 1; padding: 8px; border: none; border-radius: 4px; cursor: pointer; color: white; font-weight: bold; }
+    .btn-pay      { background: #27ae60; }
+    .btn-cancel   { background: #e74c3c; }
+    .btn-collect  { background: #2980b9; }
+    .btn:hover    { filter: brightness(1.1); }
+    .btn:disabled { background: #bdc3c7; cursor: not-allowed; }
+    .order-limit-notice { font-size: 12px; color: #e67e22; text-align: center; padding: 6px; background: #fdf2e9; border-radius: 4px; margin-bottom: 10px; display: none; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(-10px); } to { opacity: 1; transform: translateY(0); } }
+  </style>
+</head>
+<body>
+
+<div class="header-container">
+  <h1>👨‍🍳 訂單管理看板</h1>
+  <div class="control-panel">
+    <span class="refresh-status" id="last-update">等待授權...</span>
+    <button id="soundToggle" class="sound-btn sound-off" onclick="toggleSound()">
+      🔇 點擊啟用接單音效
+    </button>
+  </div>
+</div>
+
+<div class="board">
+  <div class="column col-unpaid">
+    <h3>未付款</h3>
+    <div id="limit-notice-unpaid" class="order-limit-notice"></div>
+    <div id="list-unpaid">請先輸入管理員密碼...</div>
+  </div>
+  <div class="column col-paid">
+    <h3>未取餐</h3>
+    <div id="limit-notice-paid" class="order-limit-notice"></div>
+    <div id="list-paid"></div>
+  </div>
+  <div class="column col-collected">
+    <h3>已取餐</h3>
+    <div id="limit-notice-collected" class="order-limit-notice"></div>
+    <div id="list-collected"></div>
+  </div>
+</div>
+
+<audio id="notificationSound" src="usagi.mp3" preload="auto"></audio>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
+<script src="firebase-config.js"></script>
+<script>
+  firebase.initializeApp(window.firebaseConfig);
+  const firestoreDb = firebase.firestore();
+  const ADMIN_EMAIL = String(window.firebaseAdminEmail || '').toLowerCase();
+  const MAX_DISPLAY_PER_COL = 50;
+
+  let lastOrderCount = 0;
+  let soundEnabled   = false;
+  let adminToken     = "";
+  let unsubscribeOrders = null;
+
+  function isAdminUser(user) {
+    return !!user && String(user.email || '').toLowerCase() === ADMIN_EMAIL;
+  }
+
+  function listenFirebaseOrders(onData, onError) {
+    return firestoreDb.collection('orders')
+      .orderBy('createdAt', 'desc')
+      .limit(MAX_DISPLAY_PER_COL * 4)
+      .onSnapshot(snapshot => {
+        const orders = [];
+        snapshot.forEach(doc => {
+          const order = doc.data();
+          if (order.status !== '不成立') orders.push(order);
+        });
+        onData(orders);
+      }, onError);
+  }
+
+  function updateFirebaseOrderStatus(orderId, newStatus) {
+    const validStatuses = ['未付款', '已付款', '不成立', '已取餐'];
+    if (!validStatuses.includes(newStatus)) {
+      return Promise.resolve({ status: 'error', message: '不允許的狀態' });
+    }
+
+    const orderRef = firestoreDb.collection('orders').doc(orderId);
+    return firestoreDb.runTransaction(transaction => {
+      return transaction.get(orderRef).then(orderDoc => {
+        if (!orderDoc.exists) throw new Error('找不到該訂單');
+
+        const order = orderDoc.data();
+        const currentStatus = order.status;
+        if (!['未付款', '處理中', '已付款'].includes(currentStatus)) {
+          throw new Error('此訂單狀態（' + currentStatus + '）無法再變更。');
+        }
+
+        const cart = Array.isArray(order.cart) ? order.cart : [];
+        const menuRefs = newStatus === '不成立'
+          ? cart.map(item => firestoreDb.collection('menu').doc(String(item.id)))
+          : [];
+
+        return Promise.all(menuRefs.map(ref => transaction.get(ref))).then(menuDocs => {
+          transaction.update(orderRef, { status: newStatus });
+
+          if (newStatus === '不成立') {
+            cart.forEach((item, index) => {
+              const menuDoc = menuDocs[index];
+              if (!menuDoc.exists) return;
+              const currentStock = Number(menuDoc.data().stock || 0);
+              transaction.update(menuRefs[index], { stock: currentStock + Number(item.qty || 0) });
+            });
+          }
+        });
+      });
+    }).then(() => ({ status: 'success' }))
+      .catch(error => ({ status: 'error', message: error.message }));
+  }
+
+  function toggleSound() {
+    const btn   = document.getElementById('soundToggle');
+    const audio = document.getElementById('notificationSound');
+    if (!soundEnabled) {
+      audio.play()
+        .then(() => {
+          audio.pause();
+          audio.currentTime = 0;
+          soundEnabled = true;
+          btn.className   = "sound-btn sound-on";
+          btn.textContent = "🔊 接單音效已開啟";
+        })
+        .catch(() => { alert("瀏覽器阻擋音效，請允許網站播放聲音。"); });
+    } else {
+      soundEnabled    = false;
+      btn.className   = "sound-btn sound-off";
+      btn.textContent = "🔇 點擊啟用接單音效";
+    }
+  }
+
+  function renderOrderBoard(data) {
+    if (lastOrderCount !== 0 && data.length > lastOrderCount && soundEnabled) {
+      document.getElementById('notificationSound').play();
+    }
+    lastOrderCount = data.length;
+
+    // 清空三欄
+    ['list-unpaid', 'list-paid', 'list-collected'].forEach(id => {
+      document.getElementById(id).innerHTML = '';
+    });
+    ['limit-notice-unpaid', 'limit-notice-paid', 'limit-notice-collected'].forEach(id => {
+      const el = document.getElementById(id);
+      el.style.display = 'none';
+      el.textContent = '';
+    });
+
+    // 任務4：三欄分別對應「未付款/處理中」「已付款（未取餐）」「已取餐」
+    // 不成立已在後端過濾，不會出現在 data 中
+    const buckets = { '未付款': [], '已付款': [], '已取餐': [], '處理中': [] };
+    data.forEach(order => {
+      if (buckets[order.status] !== undefined) buckets[order.status].push(order);
+    });
+
+    const colMap = {
+      '處理中': { list: 'list-unpaid',    notice: 'limit-notice-unpaid'    },
+      '未付款': { list: 'list-unpaid',    notice: 'limit-notice-unpaid'    },
+      '已付款': { list: 'list-paid',      notice: 'limit-notice-paid'      },
+      '已取餐': { list: 'list-collected', notice: 'limit-notice-collected' }
+    };
+
+    Object.entries(buckets).forEach(([status, orders]) => {
+      const { list: listId, notice: noticeId } = colMap[status];
+      const listEl   = document.getElementById(listId);
+      const noticeEl = document.getElementById(noticeId);
+
+      if (orders.length > MAX_DISPLAY_PER_COL) {
+        noticeEl.textContent = '⚠️ 共 ' + orders.length + ' 筆，僅顯示最新 ' + MAX_DISPLAY_PER_COL + ' 筆';
+        noticeEl.style.display = 'block';
+      }
+
+      orders.slice(0, MAX_DISPLAY_PER_COL).forEach(order => {
+        listEl.appendChild(createOrderCard(order));
+      });
+    });
+
+    const now = new Date();
+    document.getElementById('last-update').textContent =
+      '最後更新: ' + now.getHours() + ':' + ("0"+now.getMinutes()).slice(-2) + ':' + ("0"+now.getSeconds()).slice(-2);
+  }
+
+  function loadOrders() {
+    if (!adminToken || unsubscribeOrders) return;
+    document.getElementById('last-update').textContent = "🔄 同步中...";
+
+    unsubscribeOrders = listenFirebaseOrders(renderOrderBoard, () => {
+      document.getElementById('last-update').textContent = "⚠️ 連線異常，重試中";
+    });
+  }
+
+  function createOrderCard(order) {
+    const cssClass = order.status === '未付款'  ? 'unpaid'
+                   : order.status === '已付款'  ? 'paid'
+                   : order.status === '已取餐'  ? 'collected'
+                   : order.status === '處理中'  ? 'processing'
+                   : 'collected';
+    const card = document.createElement('div');
+    card.className = 'order-card ' + cssClass;
+
+    // 時間
+    const timeDiv = document.createElement('div');
+    timeDiv.className = 'card-time';
+    timeDiv.textContent = new Date(order.time).toLocaleString();
+    card.appendChild(timeDiv);
+
+    // 任務1：直接顯示新格式訂單號（YYYYMMDD-訂單編號-SEQ）
+    const idSpan = document.createElement('strong');
+    idSpan.className = 'card-id';
+    idSpan.textContent = order.orderId;
+    card.appendChild(idSpan);
+
+    // 處理中警示
+    if (order.status === '處理中') {
+      const warnDiv = document.createElement('div');
+      warnDiv.style.cssText = 'color:#e67e22; font-size:12px; font-weight:bold; margin-bottom:4px;';
+      warnDiv.textContent = '⚠️ 異常：庫存可能未完整扣除，請確認後手動處理';
+      card.appendChild(warnDiv);
+    }
+
+    // 任務3：品項每行獨立顯示（含領餐卷號碼）
+    const itemsDiv = document.createElement('div');
+    itemsDiv.className = 'card-items';
+    order.items.split(', ').forEach(line => {
+      const p = document.createElement('p');
+      p.className = 'card-item-line';
+      p.textContent = line;
+      itemsDiv.appendChild(p);
+    });
+    card.appendChild(itemsDiv);
+
+    // 總額
+    const totalDiv = document.createElement('div');
+    totalDiv.className = 'card-total';
+    totalDiv.textContent = '總額：$' + order.totalPrice;
+    card.appendChild(totalDiv);
+
+    // 操作按鈕
+    const actionsDiv = document.createElement('div');
+    actionsDiv.className = 'actions';
+
+    if (order.status === '未付款' || order.status === '處理中') {
+      // 任務4a：未付款 → 已付款（進入未取餐欄）或退單
+      const payBtn = document.createElement('button');
+      payBtn.className = 'btn btn-pay';
+      payBtn.textContent = '✔ 已付款';
+      payBtn.dataset.orderId   = order.orderId;
+      payBtn.dataset.newStatus = '已付款';
+      payBtn.addEventListener('click', handleStatusClick);
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'btn btn-cancel';
+      cancelBtn.textContent = '✖ 退單(還庫存)';
+      cancelBtn.dataset.orderId   = order.orderId;
+      cancelBtn.dataset.newStatus = '不成立';
+      cancelBtn.addEventListener('click', handleStatusClick);
+
+      if (order.status === '處理中') {
+        const fixBtn = document.createElement('button');
+        fixBtn.className = 'btn';
+        fixBtn.style.background = '#e67e22';
+        fixBtn.textContent = '🔧 確認正常→未付款';
+        fixBtn.dataset.orderId   = order.orderId;
+        fixBtn.dataset.newStatus = '未付款';
+        fixBtn.addEventListener('click', handleStatusClick);
+        actionsDiv.appendChild(fixBtn);
+      }
+
+      actionsDiv.appendChild(payBtn);
+      actionsDiv.appendChild(cancelBtn);
+
+    } else if (order.status === '已付款') {
+      // 任務4c：未取餐 → 已取餐 或 退單(還庫存)
+      const collectBtn = document.createElement('button');
+      collectBtn.className = 'btn btn-collect';
+      collectBtn.textContent = '✔ 已取餐';
+      collectBtn.dataset.orderId   = order.orderId;
+      collectBtn.dataset.newStatus = '已取餐';
+      collectBtn.addEventListener('click', handleStatusClick);
+
+      const cancelPaidBtn = document.createElement('button');
+      cancelPaidBtn.className = 'btn btn-cancel';
+      cancelPaidBtn.textContent = '✖ 退單(還庫存)';
+      cancelPaidBtn.dataset.orderId   = order.orderId;
+      cancelPaidBtn.dataset.newStatus = '不成立';
+      cancelPaidBtn.addEventListener('click', handleStatusClick);
+
+      actionsDiv.appendChild(collectBtn);
+      actionsDiv.appendChild(cancelPaidBtn);
+
+    } else if (order.status === '已取餐') {
+      // 任務4e：已取餐為終態，不顯示任何操作按鈕
+      const doneSpan = document.createElement('span');
+      doneSpan.textContent = '✅ 已完成取餐';
+      actionsDiv.appendChild(doneSpan);
+    }
+
+    card.appendChild(actionsDiv);
+    return card;
+  }
+
+  function handleStatusClick(e) {
+    updateStatus(e.currentTarget.dataset.orderId, e.currentTarget.dataset.newStatus, e.currentTarget);
+  }
+
+  function updateStatus(orderId, newStatus, btnElement) {
+    const msg = newStatus === '不成立'
+      ? '確定要取消 [' + orderId + '] 訂單？\n(系統將自動退還對應庫存)'
+      : newStatus === '已取餐'
+      ? '確認 [' + orderId + '] 已完成取餐？'
+      : '確認 [' + orderId + '] 已收款？';
+
+    if (confirm(msg)) {
+      btnElement.textContent = "處理中...";
+      btnElement.disabled    = true;
+
+      updateFirebaseOrderStatus(orderId, newStatus)
+        .then(res => {
+          if (res.status === "error") {
+            alert("操作失敗：" + res.message);
+            btnElement.textContent = "重試";
+            btnElement.disabled    = false;
+          } else {
+            loadOrders();
+          }
+        })
+        .catch(() => {
+          alert("連線異常，請重試");
+          btnElement.textContent = "重試";
+          btnElement.disabled    = false;
+        });
+    }
+  }
+
+  function initAdmin() {
+    const adminEmail = prompt("🔒 進入店家管理控制台\n請輸入 Firebase 管理員 Email：", window.firebaseAdminEmail || "");
+    if (!adminEmail || !adminEmail.trim()) {
+      alert("必須輸入管理員 Email 才能檢視與管理訂單！");
+      document.getElementById('list-unpaid').textContent = '未授權，請重新整理頁面。';
+      return;
+    }
+
+    const adminPassword = prompt("請輸入 Firebase 管理員密碼：");
+    if (!adminPassword) {
+      alert("必須輸入密碼才能檢視與管理訂單！");
+      document.getElementById('list-unpaid').textContent = '未授權，請重新整理頁面。';
+      return;
+    }
+
+    firebase.auth().signInWithEmailAndPassword(adminEmail.trim(), adminPassword)
+      .then(credential => {
+        if (!isAdminUser(credential.user)) {
+          firebase.auth().signOut();
+          throw new Error("這個帳號不是設定好的管理員 Email。");
+        }
+        adminToken = "firebase-auth";
+        loadOrders();
+      })
+      .catch(error => {
+        alert("登入失敗：" + error.message);
+        document.getElementById('list-unpaid').textContent = '未授權，請重新整理頁面。';
+      });
+  }
+
+  initAdmin();
+</script>
+</body>
+</html>

@@ -1,0 +1,76 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function adminEmail() {
+      return "tayjy0304@gmail.com";
+    }
+
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email == adminEmail();
+    }
+
+    function isPublicStockDecrease() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["stock"])
+        && request.resource.data.stock is int
+        && request.resource.data.stock >= 0
+        && request.resource.data.stock <= resource.data.stock;
+    }
+
+    function isPublicOrderCreate(orderId) {
+      return request.resource.data.keys().hasOnly([
+          "time",
+          "createdAt",
+          "orderId",
+          "items",
+          "totalPrice",
+          "status",
+          "cart"
+        ])
+        && request.resource.data.orderId == orderId
+        && request.resource.data.status == "未付款"
+        && (request.resource.data.totalPrice is int || request.resource.data.totalPrice is float)
+        && request.resource.data.totalPrice > 0
+        && request.resource.data.cart is list
+        && request.resource.data.cart.size() > 0
+        && request.resource.data.cart.size() <= 20;
+    }
+
+    match /menu/{itemId} {
+      allow read: if true;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || isPublicStockDecrease();
+    }
+
+    match /orders/{orderId} {
+      allow create: if isPublicOrderCreate(orderId);
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /counters/{dateKey} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if request.resource.data.keys().hasOnly(["seq"])
+        && request.resource.data.seq == 1;
+      allow update: if request.resource.data.keys().hasOnly(["seq"])
+        && resource.data.seq is int
+        && request.resource.data.seq == resource.data.seq + 1;
+      allow delete: if isAdmin();
+    }
+
+    match /ticketCounts/{itemId} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if request.resource.data.keys().hasOnly(["count"])
+        && request.resource.data.count is int
+        && request.resource.data.count > 0
+        && request.resource.data.count <= 500;
+      allow update: if request.resource.data.keys().hasOnly(["count"])
+        && resource.data.count is int
+        && request.resource.data.count > resource.data.count
+        && request.resource.data.count <= resource.data.count + 500;
+      allow delete: if isAdmin();
+    }
+  }
+}
